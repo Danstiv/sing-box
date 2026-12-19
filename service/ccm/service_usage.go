@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net/http"
 	"os"
 	"regexp"
 	"sync"
@@ -14,6 +15,21 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/service/filemanager"
 )
+
+const usageStatsPath = "/ccm/usage"
+
+func (s *Service) serveUsageStats(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, r, http.StatusMethodNotAllowed, "invalid_request_error", "method not allowed")
+		return
+	}
+	if s.usageTracker == nil {
+		writeJSONError(w, r, http.StatusNotFound, "not_found_error", "usage tracking is disabled")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(s.usageTracker.ToJSON())
+}
 
 type UsageStats struct {
 	RequestCount                    int   `json:"request_count"`
