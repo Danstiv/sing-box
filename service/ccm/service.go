@@ -355,7 +355,7 @@ func (s *Service) newUpstreamRequest(w http.ResponseWriter, r *http.Request, ctx
 }
 
 func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if !strings.HasPrefix(r.URL.Path, "/v1/") && r.URL.Path != oauthUsagePath && r.URL.Path != rateLimitsPath {
+	if !strings.HasPrefix(r.URL.Path, "/v1/") && r.URL.Path != oauthUsagePath && r.URL.Path != rateLimitsPath && r.URL.Path != usageStatsPath {
 		writeJSONError(w, r, http.StatusNotFound, "not_found_error", "Not found")
 		return
 	}
@@ -389,6 +389,9 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case oauthUsagePath:
 		s.serveOAuthUsage(w, r)
+		return
+	case usageStatsPath:
+		s.serveUsageStats(w, r)
 		return
 	}
 
