@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"os"
@@ -50,9 +51,22 @@ type CostCombination struct {
 	ByUser        map[string]UsageStats `json:"by_user"`
 }
 
+const (
+	recentCostBucketSeconds = 60
+	recentCostRetention     = 24 * time.Hour
+)
+
+// recentCostBucket holds costs of requests observed within one minute, for rolling window summaries.
+type recentCostBucket struct {
+	StartUnix int64              `json:"start_unix"`
+	TotalUSD  float64            `json:"total_usd"`
+	ByUser    map[string]float64 `json:"by_user"`
+}
+
 type AggregatedUsage struct {
-	LastUpdated  time.Time         `json:"last_updated"`
-	Combinations []CostCombination `json:"combinations"`
+	LastUpdated  time.Time          `json:"last_updated"`
+	Combinations []CostCombination  `json:"combinations"`
+	RecentCosts  []recentCostBucket `json:"recent_costs"`
 	mutex        sync.Mutex
 	ctx          context.Context
 	filePath     string
@@ -84,16 +98,26 @@ type CostCombinationJSON struct {
 }
 
 type CostsSummaryJSON struct {
-	TotalUSD      float64                       `json:"total_usd"`
-	ByUser        map[string]float64            `json:"by_user"`
-	ByWeek        map[string]float64            `json:"by_week,omitempty"`
-	ByUserAndWeek map[string]map[string]float64 `json:"by_user_and_week,omitempty"`
+	TotalUSD       float64                       `json:"total_usd"`
+	LastHourUSD    float64                       `json:"last_hour_usd"`
+	LastDayUSD     float64                       `json:"last_day_usd"`
+	ByUser         map[string]float64            `json:"by_user"`
+	ByUserLastHour map[string]float64            `json:"by_user_last_hour"`
+	ByUserLastDay  map[string]float64            `json:"by_user_last_day"`
+	ByWeek         map[string]float64            `json:"by_week,omitempty"`
+	ByUserAndWeek  map[string]map[string]float64 `json:"by_user_and_week,omitempty"`
 }
 
 type AggregatedUsageJSON struct {
 	LastUpdated  time.Time             `json:"last_updated"`
 	Costs        CostsSummaryJSON      `json:"costs"`
 	Combinations []CostCombinationJSON `json:"combinations"`
+}
+
+// usageFileJSON is the persisted format: the public summary plus raw buckets needed to restore rolling windows.
+type usageFileJSON struct {
+	*AggregatedUsageJSON
+	RecentCosts []recentCostBucket `json:"recent_costs,omitempty"`
 }
 
 type WeeklyCycleHint struct {
@@ -337,6 +361,11 @@ func getPricing(model string, contextWindow int) ModelPricing {
 }
 
 func calculateCost(stats UsageStats, model string, contextWindow int) float64 {
+	return roundCost(calculateUnroundedCost(stats, model, contextWindow))
+}
+
+// calculateUnroundedCost is used for per-request costs, where cent rounding would zero out small requests.
+func calculateUnroundedCost(stats UsageStats, model string, contextWindow int) float64 {
 	pricing := getPricing(model, contextWindow)
 
 	cacheCreationCost := 0.0
@@ -348,12 +377,10 @@ func calculateCost(stats UsageStats, model string, contextWindow int) float64 {
 		cacheCreationCost = float64(stats.CacheCreationInputTokens) * pricing.CacheWritePrice5Minute
 	}
 
-	cost := (float64(stats.InputTokens)*pricing.InputPrice +
+	return (float64(stats.InputTokens)*pricing.InputPrice +
 		float64(stats.OutputTokens)*pricing.OutputPrice +
 		float64(stats.CacheReadInputTokens)*pricing.CacheReadPrice +
 		cacheCreationCost) / 1_000_000
-
-	return math.Round(cost*100) / 100
 }
 
 func roundCost(cost float64) float64 {
@@ -545,10 +572,59 @@ func deriveWeekStartUnix(cycleHint *WeeklyCycleHint) int64 {
 	return cycleHint.ResetAt.UTC().Add(-windowDuration).Unix()
 }
 
+func addRecentCost(buckets []recentCostBucket, observedAt time.Time, user string, cost float64) []recentCostBucket {
+	startUnix := observedAt.Unix() / recentCostBucketSeconds * recentCostBucketSeconds
+	// Requests are recorded on completion, so a late one lands in the newest bucket instead of reordering.
+	if len(buckets) == 0 || buckets[len(buckets)-1].StartUnix < startUnix {
+		buckets = append(buckets, recentCostBucket{
+			StartUnix: startUnix,
+			ByUser:    make(map[string]float64),
+		})
+	}
+	bucket := &buckets[len(buckets)-1]
+	bucket.TotalUSD += cost
+	if user != "" {
+		bucket.ByUser[user] += cost
+	}
+	return buckets
+}
+
+func pruneRecentCosts(buckets []recentCostBucket, now time.Time) []recentCostBucket {
+	cutoffUnix := now.Add(-recentCostRetention).Unix()
+	index := 0
+	for index < len(buckets) && buckets[index].StartUnix+recentCostBucketSeconds <= cutoffUnix {
+		index++
+	}
+	return buckets[index:]
+}
+
+// sumRecentCosts includes every bucket overlapping the window, so the window is accurate to one bucket.
+func sumRecentCosts(buckets []recentCostBucket, now time.Time, window time.Duration) (float64, map[string]float64) {
+	cutoffUnix := now.Add(-window).Unix()
+	var total float64
+	byUser := make(map[string]float64)
+	for _, bucket := range buckets {
+		if bucket.StartUnix+recentCostBucketSeconds <= cutoffUnix {
+			continue
+		}
+		total += bucket.TotalUSD
+		for user, cost := range bucket.ByUser {
+			byUser[user] += cost
+		}
+	}
+	for user, cost := range byUser {
+		byUser[user] = roundCost(cost)
+	}
+	return roundCost(total), byUser
+}
+
 func (u *AggregatedUsage) ToJSON() *AggregatedUsageJSON {
 	u.mutex.Lock()
 	defer u.mutex.Unlock()
+	return u.buildJSONLocked(time.Now())
+}
 
+func (u *AggregatedUsage) buildJSONLocked(now time.Time) *AggregatedUsageJSON {
 	result := &AggregatedUsageJSON{
 		LastUpdated: u.LastUpdated,
 		Costs: CostsSummaryJSON{
@@ -576,6 +652,9 @@ func (u *AggregatedUsage) ToJSON() *AggregatedUsageJSON {
 		result.Costs.ByUser[user] = roundCost(cost)
 	}
 
+	result.Costs.LastHourUSD, result.Costs.ByUserLastHour = sumRecentCosts(u.RecentCosts, now, time.Hour)
+	result.Costs.LastDayUSD, result.Costs.ByUserLastDay = sumRecentCosts(u.RecentCosts, now, 24*time.Hour)
+
 	return result
 }
 
@@ -585,6 +664,7 @@ func (u *AggregatedUsage) Load() error {
 
 	u.LastUpdated = time.Time{}
 	u.Combinations = nil
+	u.RecentCosts = nil
 
 	data, err := filemanager.ReadFile(u.ctx, u.filePath)
 	if err != nil {
@@ -595,8 +675,9 @@ func (u *AggregatedUsage) Load() error {
 	}
 
 	var temp struct {
-		LastUpdated  time.Time         `json:"last_updated"`
-		Combinations []CostCombination `json:"combinations"`
+		LastUpdated  time.Time          `json:"last_updated"`
+		Combinations []CostCombination  `json:"combinations"`
+		RecentCosts  []recentCostBucket `json:"recent_costs"`
 	}
 
 	err = json.Unmarshal(data, &temp)
@@ -607,14 +688,32 @@ func (u *AggregatedUsage) Load() error {
 	u.LastUpdated = temp.LastUpdated
 	u.Combinations = temp.Combinations
 	normalizeCombinations(u.Combinations)
+	u.RecentCosts = pruneRecentCosts(temp.RecentCosts, time.Now())
+	for index := range u.RecentCosts {
+		if u.RecentCosts[index].ByUser == nil {
+			u.RecentCosts[index].ByUser = make(map[string]float64)
+		}
+	}
 
 	return nil
 }
 
 func (u *AggregatedUsage) Save() error {
-	jsonData := u.ToJSON()
+	u.mutex.Lock()
+	now := time.Now()
+	u.RecentCosts = pruneRecentCosts(u.RecentCosts, now)
+	fileData := usageFileJSON{
+		AggregatedUsageJSON: u.buildJSONLocked(now),
+		RecentCosts:         make([]recentCostBucket, len(u.RecentCosts)),
+	}
+	// Deep copy: bucket maps keep changing after the mutex is released.
+	for index, bucket := range u.RecentCosts {
+		bucket.ByUser = maps.Clone(bucket.ByUser)
+		fileData.RecentCosts[index] = bucket
+	}
+	u.mutex.Unlock()
 
-	data, err := json.MarshalIndent(jsonData, "", "  ")
+	data, err := json.MarshalIndent(fileData, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -670,6 +769,16 @@ func (u *AggregatedUsage) AddUsageWithCycleHint(
 	weekStartUnix := deriveWeekStartUnix(cycleHint)
 
 	addUsageToCombinations(&u.Combinations, model, contextWindow, weekStartUnix, messagesCount, inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens, cacheCreation5MinuteTokens, cacheCreation1HourTokens, user)
+
+	requestCost := calculateUnroundedCost(UsageStats{
+		InputTokens:                     inputTokens,
+		OutputTokens:                    outputTokens,
+		CacheReadInputTokens:            cacheReadTokens,
+		CacheCreationInputTokens:        cacheCreationTokens,
+		CacheCreation5MinuteInputTokens: cacheCreation5MinuteTokens,
+		CacheCreation1HourInputTokens:   cacheCreation1HourTokens,
+	}, model, contextWindow)
+	u.RecentCosts = pruneRecentCosts(addRecentCost(u.RecentCosts, observedAt, user, requestCost), observedAt)
 
 	go u.scheduleSave()
 
