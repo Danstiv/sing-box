@@ -354,8 +354,16 @@ func (s *Service) newUpstreamRequest(w http.ResponseWriter, r *http.Request, ctx
 	return proxyRequest, true
 }
 
+// localHandlers serve requests on the proxy itself; every other allowed path goes upstream.
+var localHandlers = map[string]func(*Service, http.ResponseWriter, *http.Request){
+	oauthUsagePath: (*Service).serveOAuthUsage,
+	rateLimitsPath: (*Service).serveRateLimits,
+	usageStatsPath: (*Service).serveUsageStats,
+}
+
 func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if !strings.HasPrefix(r.URL.Path, "/v1/") && r.URL.Path != oauthUsagePath && r.URL.Path != rateLimitsPath && r.URL.Path != usageStatsPath {
+	localHandler, isLocal := localHandlers[r.URL.Path]
+	if !isLocal && !strings.HasPrefix(r.URL.Path, "/v1/") {
 		writeJSONError(w, r, http.StatusNotFound, "not_found_error", "Not found")
 		return
 	}
@@ -383,15 +391,8 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	switch r.URL.Path {
-	case rateLimitsPath:
-		s.serveRateLimits(w, r)
-		return
-	case oauthUsagePath:
-		s.serveOAuthUsage(w, r)
-		return
-	case usageStatsPath:
-		s.serveUsageStats(w, r)
+	if isLocal {
+		localHandler(s, w, r)
 		return
 	}
 
