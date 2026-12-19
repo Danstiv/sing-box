@@ -1,10 +1,6 @@
 ---
-icon: material/note-remove
+icon: material/new-box
 ---
-
-!!! failure "Removed in sing-box 1.14.10"
-
-    CCM service was removed in sing-box 1.14.10. This usage has no value; use ADE instead. The service has long been unable to work properly and carries risks.
 
 !!! question "Since sing-box 1.13.0"
 

@@ -24,10 +24,10 @@ icon: material/new-box
 | 类型              | 格式                                  |
 |-------------------|---------------------------------------|
 | `api`             | [sing-box API](./api)                 |
-| `ccm`             | :material-note-remove: [CCM](./ccm)   |
+| `ccm`             | [CCM](./ccm)                          |
 | `derp`            | [DERP](./derp)                        |
 | `hysteria-realm`  | [Hysteria Realm](./hysteria-realm)    |
-| `ocm`             | :material-note-remove: [OCM](./ocm)   |
+| `ocm`             | [OCM](./ocm)                          |
 | `resolved`        | [Resolved](./resolved)                |
 | `ssm-api`         | [SSM API](./ssm-api)                  |
 | `usbip-server`    | [USB/IP Server](./usbip-server)       |

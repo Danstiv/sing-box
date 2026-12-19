@@ -1,10 +1,6 @@
 ---
-icon: material/note-remove
+icon: material/new-box
 ---
-
-!!! failure "已在 sing-box 1.14.10 移除"
-
-    CCM 服务已在 sing-box 1.14.10 中被移除。此类用法已无价值，应使用 ADE，且该服务已长期无法正常工作并存在风险。
 
 !!! question "自 sing-box 1.13.0 起"
 
