@@ -58,22 +58,31 @@ type rateLimitsResponse struct {
 	Headers    map[string]json.RawMessage `json:"headers"`
 }
 
-func (s *Service) serveRateLimits(w http.ResponseWriter, r *http.Request) {
+// buildRateLimitsResponse returns nil until the first upstream response with rate limit headers.
+func (s *Service) buildRateLimitsResponse() *rateLimitsResponse {
 	s.rateLimits.access.RLock()
 	headers := s.rateLimits.headers
 	updatedAt := s.rateLimits.updatedAt
 	s.rateLimits.access.RUnlock()
 
 	if headers == nil {
+		return nil
+	}
+	return &rateLimitsResponse{
+		UpdatedAt:  updatedAt.UTC(),
+		AgeSeconds: int64(time.Since(updatedAt).Seconds()),
+		Headers:    headers,
+	}
+}
+
+func (s *Service) serveRateLimits(w http.ResponseWriter, r *http.Request) {
+	response := s.buildRateLimitsResponse()
+	if response == nil {
 		writeJSONError(w, r, http.StatusNotFound, "not_found_error", "no rate limit headers observed yet")
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(rateLimitsResponse{
-		UpdatedAt:  updatedAt.UTC(),
-		AgeSeconds: int64(time.Since(updatedAt).Seconds()),
-		Headers:    headers,
-	})
+	json.NewEncoder(w).Encode(response)
 }
 
 // oauthUsageCache shields the heavily rate limited upstream usage endpoint.
