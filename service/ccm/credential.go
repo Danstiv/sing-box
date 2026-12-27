@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"os/user"
@@ -63,22 +64,68 @@ func readCredentialsFromFile(ctx context.Context, path string) (*oauthCredential
 }
 
 func writeCredentialsToFile(ctx context.Context, oauthCredentials *oauthCredentials, path string) error {
-	data, err := json.MarshalIndent(map[string]any{
-		"claudeAiOauth": oauthCredentials,
-	}, "", "  ")
+	existingData, err := filemanager.ReadFile(ctx, path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	data, err := mergeCredentialsJSON(existingData, oauthCredentials)
 	if err != nil {
 		return err
 	}
 	return filemanager.WriteFile(ctx, path, data, 0o600)
 }
 
+// mergeCredentialsJSON overlays known fields onto the existing credentials document,
+// so fields written by Claude Code that ccm does not model survive a token refresh.
+func mergeCredentialsJSON(existingData []byte, oauthCredentials *oauthCredentials) ([]byte, error) {
+	document := make(map[string]json.RawMessage)
+	claudeAIAuth := make(map[string]json.RawMessage)
+	if len(existingData) > 0 {
+		err := json.Unmarshal(existingData, &document)
+		if err != nil {
+			return nil, E.Cause(err, "parse existing credentials")
+		}
+		if document == nil {
+			document = make(map[string]json.RawMessage)
+		}
+		if rawClaudeAIAuth, exists := document["claudeAiOauth"]; exists {
+			err = json.Unmarshal(rawClaudeAIAuth, &claudeAIAuth)
+			if err != nil {
+				return nil, E.Cause(err, "parse existing claudeAiOauth")
+			}
+			if claudeAIAuth == nil {
+				claudeAIAuth = make(map[string]json.RawMessage)
+			}
+		}
+	}
+
+	knownData, err := json.Marshal(oauthCredentials)
+	if err != nil {
+		return nil, err
+	}
+	var knownFields map[string]json.RawMessage
+	err = json.Unmarshal(knownData, &knownFields)
+	if err != nil {
+		return nil, err
+	}
+	maps.Copy(claudeAIAuth, knownFields)
+
+	document["claudeAiOauth"], err = json.Marshal(claudeAIAuth)
+	if err != nil {
+		return nil, err
+	}
+	return json.MarshalIndent(document, "", "  ")
+}
+
 type oauthCredentials struct {
-	AccessToken      string   `json:"accessToken"`
-	RefreshToken     string   `json:"refreshToken"`
-	ExpiresAt        int64    `json:"expiresAt"`
-	Scopes           []string `json:"scopes,omitempty"`
-	SubscriptionType string   `json:"subscriptionType,omitempty"`
-	IsMax            bool     `json:"isMax,omitempty"`
+	AccessToken  string `json:"accessToken"`
+	RefreshToken string `json:"refreshToken"`
+	ExpiresAt    int64  `json:"expiresAt"`
+	// RefreshTokenExpiresAt is the login expiry shown by `claude auth status`, in unix milliseconds.
+	RefreshTokenExpiresAt int64    `json:"refreshTokenExpiresAt,omitempty"`
+	Scopes                []string `json:"scopes,omitempty"`
+	SubscriptionType      string   `json:"subscriptionType,omitempty"`
+	IsMax                 bool     `json:"isMax,omitempty"`
 }
 
 func (c *oauthCredentials) needsRefresh() bool {
@@ -124,6 +171,8 @@ func refreshToken(httpClient *http.Client, credentials *oauthCredentials) (*oaut
 		AccessToken  string `json:"access_token"`
 		RefreshToken string `json:"refresh_token"`
 		ExpiresIn    int    `json:"expires_in"`
+		// Optional: when absent, the previously known login expiry is kept.
+		RefreshTokenExpiresIn int64 `json:"refresh_token_expires_in"`
 	}
 	err = json.NewDecoder(response.Body).Decode(&tokenResponse)
 	if err != nil {
@@ -135,7 +184,11 @@ func refreshToken(httpClient *http.Client, credentials *oauthCredentials) (*oaut
 	if tokenResponse.RefreshToken != "" {
 		newCredentials.RefreshToken = tokenResponse.RefreshToken
 	}
-	newCredentials.ExpiresAt = time.Now().UnixMilli() + int64(tokenResponse.ExpiresIn)*1000
+	now := time.Now()
+	newCredentials.ExpiresAt = now.UnixMilli() + int64(tokenResponse.ExpiresIn)*1000
+	if tokenResponse.RefreshTokenExpiresIn > 0 {
+		newCredentials.RefreshTokenExpiresAt = now.UnixMilli() + tokenResponse.RefreshTokenExpiresIn*1000
+	}
 
 	return &newCredentials, nil
 }
