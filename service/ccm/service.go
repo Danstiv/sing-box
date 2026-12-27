@@ -360,6 +360,7 @@ var localHandlers = map[string]func(*Service, http.ResponseWriter, *http.Request
 	rateLimitsPath: (*Service).serveRateLimits,
 	usageStatsPath: (*Service).serveUsageStats,
 	authStatusPath: (*Service).serveAuthStatus,
+	statusPath:     (*Service).serveStatus,
 }
 
 func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {

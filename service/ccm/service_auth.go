@@ -30,15 +30,37 @@ func (s *Service) serveAuthStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(s.buildAuthStatusResponse())
+}
+
+func (s *Service) buildAuthStatusResponse() authStatusResponse {
 	s.accessMutex.RLock()
-	response := authStatusResponse{
+	defer s.accessMutex.RUnlock()
+	return authStatusResponse{
 		SubscriptionType:     s.credentials.SubscriptionType,
 		Scopes:               s.credentials.Scopes,
 		LoginExpiresAt:       convertUnixMilliToTime(s.credentials.RefreshTokenExpiresAt),
 		AccessTokenExpiresAt: convertUnixMilliToTime(s.credentials.ExpiresAt),
 	}
-	s.accessMutex.RUnlock()
+}
 
+const statusPath = "/ccm/status"
+
+// statusResponse combines /ccm/auth and /ccm/rate-limits; RateLimits is null until headers are observed.
+type statusResponse struct {
+	Auth       authStatusResponse  `json:"auth"`
+	RateLimits *rateLimitsResponse `json:"rate_limits"`
+}
+
+func (s *Service) serveStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, r, http.StatusMethodNotAllowed, "invalid_request_error", "method not allowed")
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(response)
+	json.NewEncoder(w).Encode(statusResponse{
+		Auth:       s.buildAuthStatusResponse(),
+		RateLimits: s.buildRateLimitsResponse(),
+	})
 }
